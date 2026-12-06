@@ -1,6 +1,7 @@
 param([ValidateSet('prepare', 'build', 'preflight', 'publish', 'release')][string]$Phase)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$pipelineStages = @('checkout','setup','test','pack','integration','archive','publish','release')
 
 function Invoke-Dotnet([string[]]$Arguments) {
     & dotnet @Arguments | Out-Host
@@ -21,7 +22,7 @@ function Get-Version([string]$Value, [string]$Tag) {
 
 function Get-Stages([string]$Value) {
     $stages = @($Value -split '[,\s]+' | Where-Object { $_ })
-    if (!$stages.Count -or @($stages | Where-Object { $_ -cnotin @('checkout','setup','test','pack','integration','archive','publish','release') }).Count) { throw 'Unknown or empty stages list.' }
+    if (!$stages.Count -or @($stages | Where-Object { $_ -cnotin $pipelineStages }).Count) { throw 'Unknown or empty stages list.' }
     if ('integration' -in $stages -and 'pack' -notin $stages) { throw 'integration requires pack.' }
     if ('publish' -in $stages -and 'pack' -notin $stages) { throw 'publish requires pack.' }
     if ('archive' -in $stages -and 'pack' -notin $stages) { throw 'archive requires pack.' }
@@ -152,8 +153,12 @@ function Invoke-Tests([string]$Target, [string[]]$Extra = @()) {
     Invoke-Dotnet ($args + $Extra)
 }
 
-function Get-TestProjects([bool]$Integration, [string]$Target = '') {
-    $projects = if ($Target) { @(Get-PackProjects $Target) } else { @(Get-ChildItem tests -Filter '*.csproj' -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/](bin|obj|artifacts)[\\/]' } | Sort-Object FullName | ForEach-Object FullName) }
+function Get-TestProjects([bool]$Integration, [string]$Target = '', [switch]$AllowNoMatches) {
+    $projects = if ($Target) {
+        @(Get-PackProjects $Target)
+    } elseif (Test-Path -LiteralPath tests -PathType Container) {
+        @(Get-ChildItem -LiteralPath tests -Filter '*.csproj' -Recurse -File | Where-Object { [IO.Path]::GetRelativePath($PWD.Path, $_.FullName) -notmatch '[\\/](bin|obj|artifacts)[\\/]' } | Sort-Object FullName | ForEach-Object FullName)
+    }
     $selected = @()
     foreach ($project in $projects) {
         $metadata = Get-ProjectMetadata $project $(if ($Integration) { 'Release' } else { 'Debug' })
@@ -163,12 +168,16 @@ function Get-TestProjects([bool]$Integration, [string]$Target = '') {
             if ($isIntegration -eq $Integration) { $selected += $project }
         }
     }
-    if (!$selected.Count) { throw 'No matching test projects; set IsTestProject/NugetizerIntegrationTest or omit the stage.' }
+    if (!$selected.Count -and ($Target -or !$AllowNoMatches)) {
+        if ($Integration) { throw 'No matching integration test projects; set NugetizerIntegrationTest=true or omit integration from stages.' }
+        throw 'No matching test projects; set IsTestProject/IsTestingPlatformApplication or omit the test stage.'
+    }
     return $selected
 }
 
 function Invoke-Pipeline([string]$Phase) {
-    $stages = @(Get-Stages $env:NG_STAGES)
+    $defaultStages = !$env:NG_STAGES
+    $stages = if ($defaultStages) { $pipelineStages } else { @(Get-Stages $env:NG_STAGES) }
     $version = if ('pack' -in $stages) { Get-Version $env:NG_VERSION $env:GITHUB_REF_NAME } else { '' }
     if ($Phase -eq 'prepare') {
         if ('publish' -in $stages -and !$env:NG_USER) { throw 'Set NUGET_USER or nuget-user.' }
@@ -198,7 +207,11 @@ function Invoke-Pipeline([string]$Phase) {
                 @(Get-Packages $directory $version) | ConvertTo-Json -AsArray | Set-Content (Join-Path $directory 'manifest.json')
             }
             if ('integration' -in $stages) {
-                $targets = @(Get-TestProjects $true $env:NG_INTEGRATION)
+                $targets = @(Get-TestProjects $true $env:NG_INTEGRATION -AllowNoMatches:$defaultStages)
+                if (!$targets.Count) {
+                    Write-Host 'No integration test projects found under tests; skipping integration.'
+                    return
+                }
                 foreach ($target in $targets) {
                     $artifacts = Join-Path $directory ('integration-' + [guid]::NewGuid().ToString('N'))
                     $properties = @('-p:UseArtifactsOutput=true', "-p:ArtifactsPath=$artifacts", "-p:RestorePackagesPath=$env:NUGET_PACKAGES", "-p:RestoreAdditionalProjectSources=$directory", "-p:PackageUnderTestVersion=$version", '-p:Configuration=Release')

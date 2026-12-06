@@ -112,6 +112,15 @@ function Test-Wrappers {
         Reject { & $pipeline -Phase prepare } 'Mismatched release tag accepted.'
         $env:GITHUB_REF_NAME='v10.0.0'; $env:NG_USER=''
         Reject { & $pipeline -Phase prepare } 'Missing policy user accepted.'
+        $env:NG_USER='fixture-user'
+        $inputs.Remove('stages')
+        $env:NG_INPUTS=$inputs | ConvertTo-Json
+        $env:GITHUB_OUTPUT=Join-Path $root 'default-outputs'
+        $state.Calls=@()
+        & $pipeline -Phase prepare
+        $flags=@(Get-Content $env:GITHUB_OUTPUT | Where-Object { $_ -match '=true$' })
+        Assert (($flags -join ' ') -ceq 'checkout=true setup=true test=true pack=true integration=true archive=true publish=true release=true') 'Default stages did not reach the action outputs.'
+        Assert ($state.Calls.Count -eq 0) 'Prepare attempted discovery before checkout and setup.'
     } finally { foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name,$saved[$name]) } }
 }
 function Test-IntegrationWrapper {
@@ -124,6 +133,11 @@ function Test-IntegrationWrapper {
         if ($args[0] -eq '--version') { return '11.0.100' }
         if ($args[0] -eq 'msbuild') {
             $name=[IO.Path]::GetFileName($args[1])
+            if ($state.Mode -eq 'metadata failure' -and $name -eq 'broken.csproj') {
+                Set-Variable LASTEXITCODE 42 -Scope 1
+                return
+            }
+            if ($name -eq 'broken.csproj') { throw 'An excluded project was evaluated.' }
             return (@{Properties=@{IsTestProject=($name -ne 'library.csproj').ToString();NugetizerIntegrationTest=($name -eq 'integration tests.csproj').ToString();IsPackable=($name -eq 'library.csproj').ToString()}} | ConvertTo-Json -Compress)
         }
         if ($args[0] -eq 'pack') {
@@ -145,7 +159,8 @@ function Test-IntegrationWrapper {
     try {
         $consumer=Join-Path $root 'integration-wrapper'; New-Item -ItemType Directory $consumer | Out-Null
         foreach ($name in @('library.csproj','source tests.csproj','integration tests.csproj')) { Set-Content (Join-Path $consumer $name) '<Project />' }
-        $env:NG_INPUTS=@{stages='test pack integration';'working-directory'=$consumer;version='10.0.0';'test-target'='source tests.csproj';'pack-target'='library.csproj';'integration-target'='integration tests.csproj'} | ConvertTo-Json
+        $inputs=@{stages='test pack integration';'working-directory'=$consumer;version='10.0.0';'test-target'='source tests.csproj';'pack-target'='library.csproj';'integration-target'='integration tests.csproj'}
+        $env:NG_INPUTS=$inputs | ConvertTo-Json
         $env:NG_DIRECTORY=$packages; $env:DOTNET_TEST_RUNNER='VSTest'; $pipeline=Join-Path $PSScriptRoot '../scripts/Nugetizer.ps1'
         $location=(Get-Location).Path
         foreach ($mode in @('success','fail','mutate')) {
@@ -163,6 +178,61 @@ function Test-IntegrationWrapper {
             if ($mode -eq 'mutate') { Assert ($state.Error -ceq 'Integration tests changed candidate packages.') 'Post-integration candidate mutation escaped detection.' }
             Assert ((Get-Location).Path -eq $location -and $env:NUGET_PACKAGES -eq $saved['NUGET_PACKAGES']) 'Integration build leaked location or cache.'
         }
+
+        function Test-IntegrationSelection([string]$ExpectedError, [string]$ExpectedRestore, [int]$ExpectedQueries) {
+            Reset-Packages
+            $state.Calls=@()
+            $env:NG_INPUTS=$inputs | ConvertTo-Json
+            $actualError=''
+            try { & $pipeline -Phase build } catch { $actualError=$_.Exception.Message }
+            Assert ($actualError -like $ExpectedError) "Expected error '$ExpectedError'; got '$actualError'."
+            $restores=@($state.Calls | Where-Object { $_[0] -eq 'restore' } | ForEach-Object { $_[1] })
+            Assert (($restores -join '|') -ceq $ExpectedRestore) "Unexpected integration restore targets: $restores"
+            Assert (@($state.Calls | Where-Object { $_[0] -eq 'msbuild' }).Count -eq $ExpectedQueries) 'Unexpected project evaluation count.'
+        }
+
+        $state.Mode='success'
+        $inputs.Remove('stages')
+        $inputs.Remove('integration-target')
+        Test-IntegrationSelection '' '' 2 # No tests directory.
+        $tests=Join-Path $consumer 'tests'
+        New-Item -ItemType Directory (Join-Path $tests 'artifacts') | Out-Null
+        Set-Content (Join-Path $tests 'artifacts/broken.csproj') '<Project />'
+        Set-Content (Join-Path $tests 'source tests.csproj') '<Project />'
+        Test-IntegrationSelection '' '' 3 # Discovery evaluated a project, but found no integration tests.
+
+        $inputs.stages='test pack integration'
+        Test-IntegrationSelection 'No matching integration test projects*' '' 3
+        $inputs.stages='test pack'
+        $inputs.'integration-target'='missing.csproj'
+        Test-IntegrationSelection '' '' 2 # An explicit omission does not resolve even a supplied target.
+
+        $inputs.stages=''
+        $inputs.'integration-target'='library.csproj'
+        Test-IntegrationSelection 'No matching integration test projects*' '' 3
+        $inputs.stages='test pack integration'
+        Test-IntegrationSelection 'No matching integration test projects*' '' 3
+        $inputs.stages=''
+        $inputs.'integration-target'='source tests.csproj'
+        Test-IntegrationSelection '*belongs to the other test phase*' '' 3
+        $inputs.'integration-target'='missing.csproj'
+        Test-IntegrationSelection '*missing.csproj*' '' 2
+        $inputs.'integration-target'='integration tests.csproj'
+        Test-IntegrationSelection '' (Join-Path $consumer 'integration tests.csproj') 3
+
+        $inputs.Remove('integration-target')
+        $discovered=Join-Path $tests 'integration tests.csproj'
+        Set-Content $discovered '<Project />'
+        Test-IntegrationSelection '' $discovered 4
+        $inputs.stages='test pack integration'
+        Test-IntegrationSelection '' $discovered 4
+        $inputs.stages='test pack'
+        Test-IntegrationSelection '' '' 2
+
+        $inputs.stages=''
+        $state.Mode='metadata failure'
+        Set-Content (Join-Path $tests 'broken.csproj') '<Project />'
+        Test-IntegrationSelection 'Could not evaluate project metadata:*broken.csproj' '' 3
     } finally { foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name,$saved[$name]) } }
 }
 function Test-ProjectClassification {

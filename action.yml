@@ -1,7 +1,7 @@
 name: pod-nugetizer
 description: Build, test and publish NuGet packages using Trusted Publishing.
 inputs:
-  stages: { description: 'Stages to run, in pipeline order.', default: 'checkout setup test pack integration archive publish release' }
+  stages: { description: 'Stages to run. If omitted, run the full pipeline with automatic integration discovery.' }
   working-directory: { description: 'Consumer project root.', default: '.' }
   test-target: { description: 'Test project or solution.' }
   integration-target: { description: 'Package integration test project or solution.' }

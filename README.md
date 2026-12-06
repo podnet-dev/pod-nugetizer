@@ -122,6 +122,16 @@ Both entrypoints default to all stages. Use spaces or commas to select a subset.
 
 Runner selection follows `global.json`; SDK 11+ also supports `DOTNET_TEST_RUNNER`. The native test CLI controls test results and failures. Nugetizer supports C# projects and `.sln`/`.slnx` solutions.
 
+### When integration runs
+
+| `stages` selection | No `integration-target` | `integration-target` supplied |
+|---|---|---|
+| Omitted | Run integration if discovery finds a marked project; otherwise skip. | Require a target that resolves to matching integration projects. |
+| Explicit list containing `integration` | Require discovery to find a marked project. | Require a target that resolves to matching integration projects. |
+| Explicit list without `integration` | Skip integration. | Skip integration; the target is ignored. |
+
+Discovery evaluates C# projects under `tests` in Release and selects those with `NugetizerIntegrationTest=true`. An absent `tests` directory or a successful search with no matches counts as no integration projects. Evaluation errors still fail the build. The source `test` stage still requires matching source tests when selected. These integration defaults require a revision containing this change; the published `v2` tag still requires integration when `stages` is omitted.
+
 ## Testing locally
 
 Keep a configuration-derived local version in shared `Directory.Build.props`:

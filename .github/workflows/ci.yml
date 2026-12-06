@@ -16,6 +16,5 @@ jobs:
           stages: setup test pack integration
           working-directory: tests/fixtures
           test-target: tests/Fixture.Tests.csproj
-          integration-target: tests/Fixture.IntegrationTests.csproj
           pack-target: src/Fixture/Fixture.csproj
           version: '10.0.0'
